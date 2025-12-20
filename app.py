@@ -2,889 +2,747 @@
 # app.py
 import streamlit as st
 import pandas as pd
-from collections import defaultdict, Counter
-from sklearn.cluster import KMeans
-from sklearn.metrics import silhouette_score
-
-from vector_store import load_store, add_records
-from local_encoder import train_incremental, encode_texts
-
-from PyPDF2 import PdfReader
-from docx import Document
-
-from pyvis.network import Network
-import networkx as nx
-import tempfile
-import streamlit.components.v1 as components
-
-# ---------------- METRICS, UTILS & ACTIONABLE HELPERS ----------------
-from datetime import datetime, timedelta
 import numpy as np
 import re
+from collections import defaultdict, Counter
+import itertools
+import math
+import warnings
+
+from sklearn.model_selection import train_test_split
+from sklearn.tree import DecisionTreeClassifier, export_text
+from sklearn.metrics import classification_report
+from sklearn.feature_selection import mutual_info_classif
+import graphviz
+import matplotlib.pyplot as plt
+
+# Vector DB interfaces
+from vector_store import load_store, add_records
+
+warnings.filterwarnings("ignore")
 
 # ==================================================
-# PAGE SETUP
+# APP SETUP
 # ==================================================
 st.set_page_config(layout="wide")
-st.title("🧠 Unified Decision Intelligence Platform")
+st.title("🌲 Business Decision Flow from Vector DB")
 
 st.markdown("""
-**Closed Decision Loop**
-1. Upload & ingest data  
-2. Train local encoder  
-3. Update vector DB  
-4. Discover ML clusters  
-5. Rank predictive signals  
-6. Generate Top-3 actions  
-7. Visualize actionable topology  
-8. Persist decisions & outcomes in the vector DB  
-9. Anchor flexibility & human-readable efficacy from actionable columns
+This app helps **non-technical users** discover **business decisions** in your data:
+1) Reads records from your **vector database** (`key: value` pairs).  
+2) **Pre‑correlates** columns to find **drivers** and **outcomes**.  
+3) Offers **outcome‑like** or **statistically dependent** columns as the **Target** (with reasons).  
+4) Builds features (top‑K one‑hot + numeric + text‑shape).  
+5) Trains a Decision Tree and renders a **business-friendly flowchart**.  
+6) Exports **Tree (SVG/DOT)**, **Predictions CSV**, **Rules**, and **Feature Importance CSV**.
 """)
 
 # ==================================================
-# GENERAL HELPERS
+# BASIC HELPERS
 # ==================================================
-def now_iso():
-    return datetime.utcnow().isoformat()
-
-def safe_len(x):
-    try:
-        return len(x)
-    except Exception:
-        return 0
-
-def unify_vectors(vectors_like):
-    """
-    Ensure we have a 2D numpy array with consistent width.
-    Pads/truncates rows to the max length observed.
-    """
-    if vectors_like is None:
-        return np.empty((0, 0))
-    # Convert to list of lists
-    rows = []
-    for v in vectors_like:
-        if isinstance(v, (list, tuple, np.ndarray)):
-            arr = np.asarray(v, dtype=float).flatten()
-            rows.append(arr)
-        else:
-            # Scalar or unknown -> treat as 1D
-            rows.append(np.asarray([float(v)], dtype=float))
-    if not rows:
-        return np.empty((0, 0))
-    max_dim = max(r.shape[0] for r in rows)
-    norm = []
-    for r in rows:
-        if r.shape[0] == max_dim:
-            norm.append(r)
-        elif r.shape[0] < max_dim:
-            pad = np.pad(r, (0, max_dim - r.shape[0]), mode="constant")
-            norm.append(pad)
-        else:
-            norm.append(r[:max_dim])
-    return np.vstack(norm)
-
-def parse_kv_pairs(text: str):
-    """Parse 'A: B | C: D' pattern into dict of lists {A:[B], C:[D]}."""
-    kv = defaultdict(list)
-    for part in str(text).split("|"):
-        if ":" in part:
-            k, v = part.split(":", 1)
-            k = k.strip()
-            v = v.strip()
-            if k and v:
-                kv[k].append(v)
-    return kv
-
-# ==================================================
-# DECISION PERSISTENCE
-# ==================================================
-def render_decision_text(d):
-    """Serialize a decision dict into a single text string stored in vector DB."""
-    return (
-        "DECISION"
-        f"|anchor:{d['anchor']}"
-        f"|value:{d['value']}"
-        f"|dominance:{round(float(d['dominance']), 4)}"
-        f"|size:{int(d['size'])}"
-        f"|score:{round(float(d['score']), 4)}"
-        f"|cohesivity:{int(d['cohesivity_pct'])}"
-        f"|chaining:{int(d['chaining_pct'])}"
-        f"|cluster_id:{int(d['cluster_id'])}"
-        f"|ts:{now_iso()}"
-    )
-
-def parse_decision_text(text: str):
-    """Deserialize decision text stored in vector DB."""
-    if not isinstance(text, str) or not text.startswith("DECISION"):
-        return None
-    kv = parse_kv_pairs(text)
-    try:
-        get1 = lambda k: (kv.get(k, [None])[0])
-        to_float = lambda x, default=0.0: float(x) if x is not None else default
-        to_int = lambda x, default=0: int(float(x)) if x is not None else default
-        return {
-            "anchor": get1("anchor"),
-            "value": get1("value"),
-            "dominance": to_float(get1("dominance")),
-            "size": to_int(get1("size")),
-            "score": to_float(get1("score")),
-            "cohesivity_pct": to_int(get1("cohesivity")),
-            "chaining_pct": to_int(get1("chaining")),
-            "cluster_id": to_int(get1("cluster_id")),
-            "ts": get1("ts"),
-            "text": text,
-            "type": "decision",
-        }
-    except Exception:
-        return None
-
-def load_history_from_vector_db(days=90):
-    """Pull decisions from vector DB within the time window."""
-    _, meta = load_store()
-    if not meta:
-        return pd.DataFrame()
-    rows = []
-    cutoff = datetime.utcnow() - timedelta(days=days)
-    for m in meta:
-        t = m.get("text", "")
-        if isinstance(t, str) and t.startswith("DECISION"):
-            d = parse_decision_text(t)
-            if d and d.get("ts"):
-                try:
-                    ts_dt = datetime.fromisoformat(d["ts"])
-                except Exception:
-                    ts_dt = cutoff
-                if ts_dt >= cutoff:
-                    rows.append({
-                        "anchor": d["anchor"],
-                        "value": d["value"],
-                        "dominance": d["dominance"],
-                        "size": d["size"],
-                        "score": d["score"],
-                        "cohesivity_pct": d["cohesivity_pct"],
-                        "chaining_pct": d["chaining_pct"],
-                        "cluster_id": d["cluster_id"],
-                        "ts": d["ts"],
-                        "ts_dt": ts_dt,
-                        "text": d["text"],
-                    })
-    return pd.DataFrame(rows)
-
-# ==================================================
-# OUTCOME PERSISTENCE
-# ==================================================
-def render_outcome_text(d, outcome, impact, notes):
-    """Persist a decision outcome in the vector DB."""
-    clean_notes = (notes or "").replace("\n", " ").strip()
-    return (
-        "OUTCOME"
-        f"|anchor:{d['anchor']}"
-        f"|value:{d['value']}"
-        f"|decision_cluster_id:{int(d['cluster_id'])}"
-        f"|outcome:{str(outcome).lower()}"
-        f"|impact:{int(impact)}"
-        f"|dominance_at_decision:{round(float(d['dominance']),4)}"
-        f"|score_at_decision:{round(float(d['score']),4)}"
-        f"|cohesivity_at_decision:{int(d['cohesivity_pct'])}"
-        f"|chaining_at_decision:{int(d['chaining_pct'])}"
-        f"|notes:{clean_notes}"
-        f"|ts:{now_iso()}"
-    )
-
-def parse_outcome_text(text: str):
-    """Deserialize outcome text stored in vector DB."""
-    if not isinstance(text, str) or not text.startswith("OUTCOME"):
-        return None
-    kv = parse_kv_pairs(text)
-    try:
-        get1 = lambda k: (kv.get(k, [None])[0])
-        to_float = lambda x, default=0.0: float(x) if x is not None else default
-        to_int = lambda x, default=0: int(float(x)) if x is not None else default
-        return {
-            "anchor": get1("anchor"),
-            "value": get1("value"),
-            "decision_cluster_id": to_int(get1("decision_cluster_id")),
-            "outcome": (get1("outcome") or "").lower(),
-            "impact": to_int(get1("impact")),
-            "dominance_at_decision": to_float(get1("dominance_at_decision")),
-            "score_at_decision": to_float(get1("score_at_decision")),
-            "cohesivity_at_decision": to_int(get1("cohesivity_at_decision")),
-            "chaining_at_decision": to_int(get1("chaining_at_decision")),
-            "notes": get1("notes"),
-            "ts": get1("ts"),
-            "text": text,
-            "type": "outcome",
-        }
-    except Exception:
-        return None
-
-def load_outcomes_from_vector_db(days=90):
-    """Pull outcomes from vector DB within the window."""
-    _, meta = load_store()
-    if not meta:
-        return pd.DataFrame()
-    rows = []
-    cutoff = datetime.utcnow() - timedelta(days=days)
-    for m in meta:
-        t = m.get("text", "")
-        if isinstance(t, str) and t.startswith("OUTCOME"):
-            o = parse_outcome_text(t)
-            if o and o.get("ts"):
-                try:
-                    ts_dt = datetime.fromisoformat(o["ts"])
-                except Exception:
-                    ts_dt = cutoff
-                if ts_dt >= cutoff:
-                    rows.append({**o, "ts_dt": ts_dt})
-    return pd.DataFrame(rows)
-
-def outcome_metrics(df_outcomes, anchor, value, window_days=30):
-    """Compute success rate and avg impact for given anchor=value within window."""
-    if df_outcomes is None or df_outcomes.empty:
-        return 0, 0, 0
-    cutoff = datetime.utcnow() - timedelta(days=window_days)
-    df = df_outcomes.copy()
-    df = df[pd.to_datetime(df["ts"], errors="coerce") >= cutoff]
-    df = df[(df["anchor"] == anchor) & (df["value"] == value)]
-    total = len(df)
-    if total == 0:
-        return 0, 0, 0
-    success_like = df["outcome"].isin(["success", "partial"])
-    success_rate = int(100 * (success_like.sum() / total))
-    avg_impact = int(df["impact"].mean()) if "impact" in df.columns and total > 0 else 0
-    return success_rate, avg_impact, total
-
-# ==================================================
-# METRICS BASE FUNCS
-# ==================================================
-def entropy_from_counter(cnt: Counter) -> float:
-    total = sum(cnt.values())
-    if total == 0:
-        return 0.0
-    ps = [c / total for c in cnt.values()]
-    return float(-sum(p * np.log(p + 1e-12) for p in ps))
-
-def cluster_cohesivity_percent(cluster_texts, cluster_vectors, dominance, global_labels, global_vectors):
-    """Combine silhouette compactness + inverse entropy + dominance to yield 0-100%."""
-    sil = 0.0
-    try:
-        if (
-            safe_len(global_vectors) >= 2
-            and safe_len(set(global_labels)) >= 2
-            and safe_len(global_vectors) == safe_len(global_labels)
-        ):
-            try:
-                sil = silhouette_score(global_vectors, global_labels, metric="cosine")
-            except Exception:
-                sil = silhouette_score(global_vectors, global_labels, metric="euclidean")
-    except Exception:
-        sil = 0.0
-
-    cnt = Counter()
-    for t in cluster_texts:
-        for part in str(t).split("|"):
-            if ":" in part:
-                a, v = part.split(":", 1)
-                cnt[(a.strip(), v.strip())] += 1
-
-    ent = entropy_from_counter(cnt)
-    unique_pairs = len(cnt)
-    max_ent = np.log(unique_pairs + 1e-12) if unique_pairs > 0 else 1.0
-    inv_ent_norm = (1.0 - min(ent / max_ent, 1.0)) if unique_pairs > 0 else 0.0
-
-    cohesivity = (0.5 * max(sil, 0.0)) + (0.5 * ((dominance * 0.6) + (inv_ent_norm * 0.4)))
-    return int(max(0.0, min(cohesivity, 1.0)) * 100)
-
-def chaining_percent(cluster_texts):
-    """Adjacency chaining within records: observed sequential edges vs. possible edges."""
-    edges_present = 0
-    edges_possible = 0
-    for t in cluster_texts:
-        kvs = []
-        for part in str(t).split("|"):
-            if ":" in part:
-                a, v = part.split(":", 1)
-                kvs.append((a.strip(), v.strip()))
-        if len(kvs) >= 2:
-            edges_possible += len(kvs) - 1
-            edges_present += len(kvs) - 1
-    if edges_possible == 0:
-        return 0
-    return int((edges_present / edges_possible) * 100)
-
-def broken_chain_reasons(dominance, size, cohesivity_pct, chaining_pct, cluster_texts, history_df, anchor, value):
-    reasons = []
-    vals = []
-    for t in cluster_texts:
-        for part in str(t).split("|"):
-            if ":" in part:
-                a, v = part.split(":", 1)
-                if a.strip() == str(anchor).strip():
-                    vals.append(v.strip())
-    if len(set(vals)) > 1:
-        reasons.append("⚠️ Conflicting values for the same anchor within cluster (inconsistent signal).")
-    if cohesivity_pct < 50:
-        reasons.append("⚠️ Low cohesivity (weak agreement / high entropy / low compactness).")
-    if dominance < 0.5 or size < 6:
-        reasons.append("ℹ️ Weak dominance or limited records; not enough support for a strong chain.")
-    hist_subset = history_df[(history_df["anchor"] == anchor) & (history_df["value"] == value)] if not history_df.empty else pd.DataFrame()
-    if len(hist_subset) >= 3:
-        med_dom = float(hist_subset["dominance"].median())
-        if dominance < (med_dom - 0.05):
-            reasons.append("🔄 Historical drift: current dominance dropped vs. median history.")
-    parse_rate = np.mean([1 if ":" in part else 0 for t in cluster_texts for part in str(t).split("|")]) if cluster_texts else 0
-    if parse_rate < 0.6:
-        reasons.append("🧩 Schema quality issues (few parsable key:value pairs).")
-    if chaining_pct < 40 and not reasons:
-        reasons.append("🪢 Low chaining continuity without clear cause; consider strengthening data linkage or feature engineering.")
-    return reasons
-
-def signal_score(dominance, size):
-    return round((dominance * 0.7) + (min(size / 10, 1) * 0.3), 2)
-
-def predict_action(anchor, value, dominance, size):
-    if dominance >= 0.65 and size >= 6:
-        return f"HIRE NEXT for {anchor} = {value}"
-    elif dominance >= 0.5:
-        return f"ALLOCATE resources to {anchor} = {value}"
-    elif dominance >= 0.4:
-        return f"REVIEW allocation for {anchor} = {value}"
-    else:
-        return f"RELEASE / DE-ALLOCATE from {anchor} = {value}"
-
-def decision_stability_percent(history_df, anchor, value, window_days=30):
-    """Stability proxy: frequency + avg dominance over window."""
-    if history_df is None or history_df.empty:
-        return 0
-    cutoff = datetime.utcnow() - timedelta(days=window_days)
-    hist = history_df.copy()
-    hist = hist[pd.to_datetime(hist["ts"], errors="coerce") >= cutoff]
-    if hist.empty:
-        return 0
-    total = len(hist)
-    freq = len(hist[(hist["anchor"] == anchor) & (hist["value"] == value)])
-    avg_dom = float(hist["dominance"].mean()) if total > 0 else 0.0
-    stability = 0.6 * (freq / total) + 0.4 * min(max(avg_dom, 0.0), 1.0)
-    return int(max(0.0, min(stability, 1.0)) * 100)
-
-# ==================================================
-# ACTIONABLE COLUMN INSIGHTS
-# ==================================================
-ACTIONABLE_KEYS = {
-    "status": ["status", "state", "decision", "result", "outcome", "stage"],
-    "reason": ["reason", "reasons", "cause", "note", "remarks", "explanation"],
-    "role": ["role", "candidate_role", "profile", "position"],
-    "required_role": ["required_role", "target_role", "demand_role", "job_role"],
-    "match_score": ["match", "fit", "score", "alignment", "similarity", "compatibility"],
-    "priority": ["priority", "severity", "urgency"],
-}
-
-SUCCESS_TERMS = {
-    "success", "selected", "hired", "allocated", "assigned", "approved", "done", "completed", "pass"
-}
-FAILURE_TERMS = {
-    "failure", "failed", "rejected", "released", "deallocated", "cancelled", "declined", "no", "drop"
-}
-PENDING_TERMS = {
-    "pending", "in progress", "ongoing", "review", "hold", "waiting", "todo"
-}
-
 def parse_kv(text: str) -> dict:
-    """Return a dict 'key' -> list of values from 'A: B | C: D' text."""
+    """Parse 'A: B | C: D' into dict: lowercased key -> list of values."""
     out = defaultdict(list)
     for part in str(text).split("|"):
         if ":" in part:
             k, v = part.split(":", 1)
-            k = k.strip().lower()
-            v = v.strip()
-            if k and v:
-                out[k].append(v)
+            out[k.strip().lower()].append(v.strip())
     return out
 
-def find_any(kv: dict, key_group: list) -> list:
-    """Return flattened list of values for any synonym key in group."""
-    vals = []
-    for k in key_group:
-        vals.extend(kv.get(k.lower(), []))
-    return vals
-
-def normalize_status(raw: str) -> str:
-    s = str(raw).strip().lower()
-    s_clean = re.sub(r"[^a-z0-9 ]+", " ", s)
-    if any(t in s_clean for t in SUCCESS_TERMS):
-        return "success"
-    if any(t in s_clean for t in FAILURE_TERMS):
-        return "failure"
-    if any(t in s_clean for t in PENDING_TERMS):
-        return "pending"
-    return "other"
-
-def jaccard(a: str, b: str) -> float:
-    A = set(re.findall(r"[a-z0-9]+", str(a).lower()))
-    B = set(re.findall(r"[a-z0-9]+", str(b).lower()))
-    if not A and not B:
-        return 0.0
-    return len(A & B) / max(1, len(A | B))
-
-def numeric_score(vals: list) -> float:
-    """Extract average numeric score (0-100 scale) from strings like '85', 'fit=0.72', 'match: 75%'."""
-    nums = []
-    for v in vals:
-        found = re.findall(r"(\d+(?:\.\d+)?)", str(v))
-        for f in found:
-            x = float(f)
-            if x <= 1.0:
-                nums.append(x * 100.0)
-            else:
-                nums.append(x)
+def extract_numeric(s: str) -> float:
+    """Extract a representative number; map 0..1 to 0..100."""
+    nums = re.findall(r"([+-]?\d+(?:\.\d+)?)", str(s))
     if not nums:
+        return np.nan
+    x = float(nums[0])
+    return x * 100.0 if 0.0 <= x <= 1.0 else x
+
+def token_count(s: str) -> int:
+    """Simple text-shape feature: number of alphanumeric tokens."""
+    return len(re.findall(r"[a-zA-Z0-9]+", str(s)))
+
+def make_business_name(raw_name: str) -> str:
+    """Map technical feature names to business-friendly labels."""
+    if "==" in raw_name:
+        col, val = raw_name.split("==", 1)
+        return f"{col.capitalize()} is '{val}'"
+    elif "__num_mean" in raw_name:
+        col = raw_name.replace("__num_mean", "")
+        return f"Average {col.capitalize()}"
+    elif "__tok_mean" in raw_name:
+        col = raw_name.replace("__tok_mean", "")
+        return f"Text complexity of {col.capitalize()}"
+    else:
+        return raw_name.capitalize()
+
+def entropy(counter: Counter) -> float:
+    total = sum(counter.values())
+    if total == 0:
         return 0.0
-    return float(np.mean([min(100.0, max(0.0, n)) for n in nums]))
+    ps = [c / total for c in counter.values()]
+    return float(-sum(p * np.log(p + 1e-12) for p in ps))
 
-def role_alignment(role_vals: list, req_role_vals: list, anchor: str, value: str) -> float:
-    """
-    Estimate role match % using:
-    - Jaccard similarity between role and required_role (best pair)
-    - Bonus if anchor=value text appears in either role side (skill/keyword alignment)
-    Returns 0..100.
-    """
-    best = 0.0
-    for r in role_vals or [""]:
-        for rr in req_role_vals or [""]:
-            best = max(best, jaccard(r, rr))
-    av = f"{anchor} {value}".strip().lower()
-    bonus = 0.0
-    if any(av in str(r).lower() for r in role_vals) or any(av in str(rr).lower() for rr in req_role_vals):
-        bonus = 0.15
-    return int(min(1.0, best + bonus) * 100)
+def looks_like_id_key(k: str) -> bool:
+    """Downrank keys that look like IDs/technical identifiers."""
+    k = k.lower()
+    return any(tok in k for tok in ["id", "uuid", "guid", "hash", "sid", "rid", "accountid"])
 
-def actionable_insights_for_cluster(cluster_texts: list, anchor: str, value: str) -> dict:
-    """
-    Compute human-readable, actionable efficacy using in-cluster records:
-    - Status distribution (success/failure/pending/other)
-    - Reasons top-5
-    - Role match % (alignment between role and required_role, with anchor-value bonus)
-    - Match score avg (0..100)
-    - Actionable Efficacy % (weighted on real-world signals)
-    """
-    status_counts = Counter()
-    reasons = Counter()
-    role_matches = []
-    match_scores = []
-
-    for t in cluster_texts:
-        kv = parse_kv(t)
-
-        st_vals = find_any(kv, ACTIONABLE_KEYS["status"])
-        if st_vals:
-            for s in st_vals:
-                status_counts[normalize_status(s)] += 1
-
-        rs_vals = find_any(kv, ACTIONABLE_KEYS["reason"])
-        for rv in rs_vals:
-            reasons[re.sub(r"\s+", " ", rv.strip().lower())] += 1
-
-        role_vals = find_any(kv, ACTIONABLE_KEYS["role"])
-        req_role_vals = find_any(kv, ACTIONABLE_KEYS["required_role"])
-        if role_vals or req_role_vals:
-            role_matches.append(role_alignment(role_vals, req_role_vals, anchor, value))
-
-        ms_vals = find_any(kv, ACTIONABLE_KEYS["match_score"])
-        match_scores.append(numeric_score(ms_vals))
-
-    total_status = sum(status_counts.values())
-    success_rate = int(100 * (status_counts.get("success", 0) / total_status)) if total_status > 0 else 0
-    failure_rate = int(100 * (status_counts.get("failure", 0) / total_status)) if total_status > 0 else 0
-    pending_rate = int(100 * (status_counts.get("pending", 0) / total_status)) if total_status > 0 else 0
-
-    role_match_pct = int(np.mean(role_matches)) if role_matches else 0
-    avg_match_score = int(np.mean(match_scores)) if match_scores else 0
-
-    actionable_efficacy = int(0.6 * success_rate + 0.25 * role_match_pct + 0.15 * avg_match_score)
-    top_reasons = [r for r, _ in reasons.most_common(5)]
-
-    return {
-        "success_rate": success_rate,
-        "failure_rate": failure_rate,
-        "pending_rate": pending_rate,
-        "role_match_pct": role_match_pct,
-        "avg_match_score": avg_match_score,
-        "actionable_efficacy_pct": actionable_efficacy,
-        "top_reasons": top_reasons,
-        "status_counts": dict(status_counts),
-    }
-
-def qualitative_badge(pct: int, high=70, low=50, good_label="✅ High", mid_label="⚠️ Moderate", low_label="🔍 Weak"):
-    if pct >= high: return f"{good_label} ({pct}%)"
-    if pct >= low: return f"{mid_label} ({pct}%)"
-    return f"{low_label} ({pct}%)"
+# Sensible default mapping from labels to actions (can be overridden in UI)
+def default_action_for_label(label: str) -> str:
+    l = str(label).lower()
+    if any(tok in l for tok in ["alloc", "approve", "success", "selected", "hire", "enable", "green"]):
+        return "Allocate Resources"
+    if any(tok in l for tok in ["release", "reject", "fail", "cancel", "dealloc", "disable", "red"]):
+        return "Release Capacity"
+    return "Review Allocation"
 
 # ==================================================
-# UPLOAD & INGESTION
-# ==================================================
-st.header("📥 Upload & Update System")
-
-uploaded_files = st.file_uploader("Upload Excel / PDF / DOCX / TXT", accept_multiple_files=True)
-
-if st.button("🚀 Ingest & Update") and uploaded_files:
-    records, texts = [], []
-
-    for f in uploaded_files:
-        # ---------- EXCEL ----------
-        if f.name.endswith(".xlsx"):
-            df = pd.read_excel(f)
-            for _, r in df.iterrows():
-                t = " | ".join(f"{c}: {r[c]}" for c in df.columns if pd.notna(r[c])).strip()
-                if t:
-                    records.append({"text": t, "source_file": f.name, "type": "excel"})
-                    texts.append(t)
-
-        # ---------- PDF ----------
-        elif f.name.endswith(".pdf"):
-            reader = PdfReader(f)
-            for p in reader.pages:
-                txt = (p.extract_text() or "").strip()
-                if txt:
-                    records.append({"text": txt, "source_file": f.name, "type": "document"})
-                    texts.append(txt)
-
-        # ---------- DOCX ----------
-        elif f.name.endswith(".docx"):
-            docx_obj = Document(f)
-            for p in docx_obj.paragraphs:
-                txt = p.text.strip()
-                if txt:
-                    records.append({"text": txt, "source_file": f.name, "type": "document"})
-                    texts.append(txt)
-
-        # ---------- TXT ----------
-        else:
-            content = f.read().decode("utf-8", errors="ignore")
-            for block in content.split("\n\n"):
-                txt = block.strip()
-                if txt:
-                    records.append({"text": txt, "source_file": f.name, "type": "document"})
-                    texts.append(txt)
-
-    if texts:
-        train_incremental(texts)
-        vectors = encode_texts(texts)
-        add_records(vectors, records)
-        st.success(f"System updated with {len(records)} new records (persisted in vector DB).")
-
-# ==================================================
-# LOAD VECTOR DB
+# LOAD DATA
 # ==================================================
 _, meta = load_store()
-if not meta:
-    st.stop()
-
-# ==================================================
-# FILTER OUT DECISION/OUTCOME RECORDS FOR CLUSTERING
-# ==================================================
-data_meta = [m for m in meta if m.get("text") and not str(m.get("text")).startswith(("DECISION", "OUTCOME"))]
-texts = [m["text"] for m in data_meta]
-vectors = encode_texts(texts) if safe_len(texts) > 0 else []
-vectors = unify_vectors(vectors)
-n_samples = vectors.shape[0]
-
-# ==================================================
-# ANCHOR FLEXIBILITY UI
-# ==================================================
-# Gather candidate anchors across all data to help selection
-candidate_anchor_set = set()
-for t in texts:
-    kv = parse_kv_pairs(t)
-    for k in kv.keys():
-        candidate_anchor_set.add(k.strip())
-candidate_anchors = sorted(list(candidate_anchor_set))
-
-st.subheader("🎯 Anchor Strategy")
-anchor_mode = st.selectbox("How should the anchor be chosen?", ["Auto (Top Frequency)", "Pick Anchor", "Pattern Contains"], index=0)
-selected_anchor_key = None
-anchor_pattern = None
-if anchor_mode == "Pick Anchor":
-    if candidate_anchors:
-        selected_anchor_key = st.selectbox("Choose anchor key", options=candidate_anchors)
-    else:
-        st.info("No candidate anchors detected yet; falling back to Auto.")
-        anchor_mode = "Auto (Top Frequency)"
-elif anchor_mode == "Pattern Contains":
-    anchor_pattern = st.text_input("Anchor key contains...", value="")
-
-# ==================================================
-# CLUSTERING (ROBUST)
-# ==================================================
-max_k = 3
-if n_samples >= 2:
-    k = min(max_k, n_samples)
-else:
-    k = 1
-
-if n_samples >= 2 and k >= 2:
-    kmeans = KMeans(n_clusters=k, n_init=10, random_state=42)
-    labels = kmeans.fit_predict(vectors)
-else:
-    labels = np.zeros(n_samples, dtype=int)
-
-# ==================================================
-# BUILD CLUSTERS
-# ==================================================
-clusters = defaultdict(list)
-for lbl, r in zip(labels, data_meta):
-    clusters[int(lbl)].append(r)
-
-# ==================================================
-# ANCHOR SELECTION LOGIC
-# ==================================================
-def pick_anchor_value(counter: Counter, anchor_mode: str, selected_anchor_key: str = None, anchor_pattern: str = None):
-    """Return (anchor, value, freq) based on current strategy. None if not found."""
-    if not counter:
-        return None
-    if anchor_mode == "Auto (Top Frequency)":
-        (anchor, value), freq = counter.most_common(1)[0]
-        return anchor, value, freq
-    if anchor_mode == "Pick Anchor" and selected_anchor_key:
-        filtered = [((a, v), c) for ((a, v), c) in counter.items() if a == selected_anchor_key]
-        if not filtered:
-            return None
-        ((anchor, value), freq) = max(filtered, key=lambda x: x[1])
-        return anchor, value, freq
-    if anchor_mode == "Pattern Contains" and anchor_pattern:
-        ap = anchor_pattern.strip().lower()
-        filtered = [((a, v), c) for ((a, v), c) in counter.items() if ap in a.lower()]
-        if not filtered:
-            return None
-        ((anchor, value), freq) = max(filtered, key=lambda x: x[1])
-        return anchor, value, freq
-    (anchor, value), freq = counter.most_common(1)[0]
-    return anchor, value, freq
-
-# ==================================================
-# BUILD UNIFIED DECISION POOL
-# ==================================================
-decision_pool = []
-
-global_labels = labels
-global_vectors = vectors
-
-for cid, recs in clusters.items():
-    size = len(recs)
-    if size == 0:
-        continue
-
-    counter = Counter()
-    cluster_texts = [r["text"] for r in recs if r.get("text")]
-
-    for r in recs:
-        for part in str(r["text"]).split("|"):
-            if ":" in part:
-                k_, v_ = part.split(":", 1)
-                counter[(k_.strip(), v_.strip())] += 1
-
-    if not counter:
-        continue
-
-    picked = pick_anchor_value(counter, anchor_mode, selected_anchor_key, anchor_pattern)
-    if picked is None:
-        continue
-
-    (anchor, value, freq) = picked
-    dominance = freq / max(size, 1)
-
-    if dominance < 0.4:
-        continue  # Ignore MONITOR signals
-
-    cluster_vecs = encode_texts(cluster_texts) if safe_len(cluster_texts) > 0 else []
-    cluster_vecs = unify_vectors(cluster_vecs)
-
-    cohesivity_pct = cluster_cohesivity_percent(cluster_texts, cluster_vecs, dominance, global_labels, global_vectors)
-    chaining_pct = chaining_percent(cluster_texts)
-    score = signal_score(dominance, size)
-
-    decision_pool.append({
-        "cluster_id": cid,
-        "anchor": anchor,
-        "value": value,
-        "dominance": dominance,
-        "size": size,
-        "score": score,
-        "cohesivity_pct": cohesivity_pct,
-        "chaining_pct": chaining_pct,
-        "records": recs
-    })
-
-# Sort & select top-3
-decision_pool.sort(key=lambda x: x["score"], reverse=True)
-top_decisions = decision_pool[:3]
-
-# ==================================================
-# PERSIST DECISIONS IN VECTOR DB
-# ==================================================
-if safe_len(top_decisions) > 0:
-    decision_texts = [render_decision_text(d) for d in top_decisions]
-    decision_vectors = encode_texts(decision_texts)
-    decision_vectors = unify_vectors(decision_vectors)
-    decision_records = [{"text": txt, "source_file": "decision", "type": "decision"} for txt in decision_texts]
-    add_records(decision_vectors, decision_records)
-
-# ==================================================
-# HISTORY & OUTCOMES FROM VECTOR DB
-# ==================================================
-df_history = load_history_from_vector_db(days=90)
-df_outcomes = load_outcomes_from_vector_db(days=90)
-
-# ==================================================
-# HUMAN-READABLE DECISION DISPLAY USING ACTIONABLE COLUMNS
-# ==================================================
-st.header("🧠 Top-3 Unified Decisions")
-
-for i, d in enumerate(top_decisions, 1):
-    decision_type = "ACT" if d["dominance"] >= 0.6 else "REVIEW"
-    action = predict_action(d["anchor"], d["value"], d["dominance"], d["size"])
-
-    # Derive actionable insights from cluster records
-    cluster_texts = [r["text"] for r in d["records"] if r.get("text")]
-    ai = actionable_insights_for_cluster(cluster_texts, d["anchor"], d["value"])
-
-    # Historical context
-    stability_pct = decision_stability_percent(df_history, d["anchor"], d["value"], window_days=30)
-    success_rate_pct_hist, avg_impact_hist, total_outcomes_hist = outcome_metrics(df_outcomes, d["anchor"], d["value"], window_days=30)
-    true_efficacy_pct = int(0.5 * stability_pct + 0.5 * success_rate_pct_hist)
-
-    # Badges
-    signal_strength_badge = qualitative_badge(int(d["dominance"] * 100))
-    cohesion_badge = qualitative_badge(d["cohesivity_pct"])
-    chaining_badge = qualitative_badge(d["chaining_pct"])
-    actionable_efficacy_badge = qualitative_badge(ai["actionable_efficacy_pct"], good_label="✅ Strong efficacy", mid_label="⚠️ Mixed efficacy")
-    stability_badge = qualitative_badge(stability_pct, good_label="✅ Stable", mid_label="⚠️ Some volatility")
-    outcome_badge = qualitative_badge(success_rate_pct_hist, good_label="✅ Positive outcomes", mid_label="⚠️ Mixed outcomes")
-    true_eff_badge = qualitative_badge(true_efficacy_pct, good_label="✅ High confidence", mid_label="⚠️ Monitor")
-
-    # Header
-    st.markdown(f"""
-### {i}. **{decision_type}: {action}**
-**Scope:** `{d['anchor']} = {d['value']}`  
-""")
-
-    # Quick badges
-    st.markdown(f"""
-**Signal Strength:** {signal_strength_badge}  
-**Pattern Cohesion:** {cohesion_badge}  
-**Continuity:** {chaining_badge}  
-**Actionable Efficacy (from status/role/match):** {actionable_efficacy_badge}  
-**Historical Stability (30d):** {stability_badge}  
-**Outcome Success (30d):** {outcome_badge} (n={total_outcomes_hist}, avg impact {avg_impact_hist})  
-**True Efficacy (30d):** {true_eff_badge}  
-""")
-
-    # Narrative
-    st.markdown(f"""
-#### 🧠 Insight Summary
-- Current signal is **{ 'strong' if d['dominance'] >= 0.6 else 'moderate' }** and the pattern is **{ 'cohesive' if d['cohesivity_pct'] >= 70 else 'mixed' }**.  
-- **Actionable signals** indicate **success rate {ai['success_rate']}%**, **role match {ai['role_match_pct']}%**, and **match score {ai['avg_match_score']}%**.  
-- **Top reasons observed:** {', '.join(ai['top_reasons']) if ai['top_reasons'] else '—'}  
-- **Status mix:** success {ai['success_rate']}%, failure {ai['failure_rate']}%, pending {ai['pending_rate']}%.  
-- Past decisions on this scope show **stability {stability_pct}%** and **outcomes {success_rate_pct_hist}%** → **overall confidence {true_efficacy_pct}%**.
-""")
-
-    # Diagnostics
-    reasons_diag = broken_chain_reasons(d["dominance"], d["size"], d["cohesivity_pct"], d["chaining_pct"], cluster_texts, df_history, d["anchor"], d["value"])
-    if reasons_diag or (ai["failure_rate"] > 0 and ai["success_rate"] < 60):
-        with st.expander("🔍 Attention areas and diagnostics"):
-            if ai["failure_rate"] > 0 and ai["success_rate"] < 60:
-                st.write("• Outcome signals show **non-trivial failure rate**; review underlying reasons and role alignment.")
-            for rsn in reasons_diag:
-                st.write("•", rsn)
-
-    # Evidence records
-    with st.expander("📄 Records driving this decision"):
-        for r in d["records"][:10]:
-            st.write("•", r["text"])
-
-# ==================================================
-# SELECT DECISION TO EXPLAIN (REQUIRED)
-# ==================================================
-st.header("🧭 Select Decision to Explain")
-
-if not top_decisions:
-    st.info("No actionable decisions available.")
-    st.stop()
-
-decision_labels = [
-    f"{i+1}. {d['anchor']} = {d['value']} "
-    f"({'ACT' if d['dominance'] >= 0.6 else 'REVIEW'})"
-    for i, d in enumerate(top_decisions)
+records = [
+    m for m in meta
+    if isinstance(m.get("text", ""), str)
+    and not m["text"].startswith(("DECISION", "OUTCOME", "MODEL"))
 ]
+if not records:
+    st.error("No records found in vector DB.")
+    st.stop()
 
-selected_index = st.selectbox("Choose a decision", options=list(range(len(top_decisions))), format_func=lambda i: decision_labels[i])
-selected_decision = top_decisions[selected_index]
-
-# ==================================================
-# OUTCOME LOGGER (EVALUATE DECISIONS TAKEN)
-# ==================================================
-st.subheader("📊 Evaluate Decision Outcome")
-
-outcome_choice = st.selectbox("Outcome", ["Success", "Partial", "Failure", "Cancelled"], index=0)
-impact_num = st.number_input("Impact (0-100)", min_value=0, max_value=100, value=50)
-notes_text = st.text_area("Notes (optional)", value="")
-
-if st.button("💾 Save Outcome"):
-    outcome_text = render_outcome_text(selected_decision, outcome_choice, impact_num, notes_text)
-    outcome_vectors = encode_texts([outcome_text])
-    outcome_vectors = unify_vectors(outcome_vectors)
-    outcome_records = [{"text": outcome_text, "source_file": "outcome", "type": "outcome"}]
-    add_records(outcome_vectors, outcome_records)
-    st.success("Outcome saved to the vector DB.")
-
-# Show current outcome metrics for the selected decision
-sr_pct, avg_imp, n_out = outcome_metrics(df_outcomes, selected_decision["anchor"], selected_decision["value"], window_days=30)
-stab_pct = decision_stability_percent(df_history, selected_decision["anchor"], selected_decision["value"], window_days=30)
-true_eff = int(0.5 * stab_pct + 0.5 * sr_pct)
-st.info(f"**Current Outcome Success Rate (30d):** {sr_pct}% (n={n_out}, avg impact={avg_imp}) • **Decision Stability (30d):** {stab_pct}% • **True Efficacy (30d):** {true_eff}%")
+st.success(f"✅ Loaded {len(records)} records from your vector DB.")
 
 # ==================================================
-# EXPLAINABLE TOPOLOGY
+# DISCOVER COLUMNS & VALUES (Profiles)
 # ==================================================
-st.header("🕸️ Decision Explanation Topology")
+key_counts = Counter()
+value_counts_by_key = defaultdict(Counter)
+numeric_ratio_by_key = Counter()
+sample_values_by_key = defaultdict(list)
 
-def render_explainable_topology(d):
-    G = nx.DiGraph()
+for m in records:
+    kv = parse_kv(m["text"])
+    for k, vals in kv.items():
+        key_counts[k] += 1
+        # Sample & numeric shape
+        seen = 0
+        numlike = 0
+        for v in vals:
+            value_counts_by_key[k][v] += 1
+            if seen < 5:
+                sample_values_by_key[k].append(v)
+            seen += 1
+            if not np.isnan(extract_numeric(v)):
+                numlike += 1
+        if seen > 0:
+            numeric_ratio_by_key[k] += numlike / seen
 
-    signal_node = "SIGNAL"
-    G.add_node(signal_node, label=f"{d['anchor']} = {d['value']}", color="#8E44AD", size=28)
+# normalize numeric ratio to average per record occurrence
+for k in numeric_ratio_by_key:
+    numeric_ratio_by_key[k] = numeric_ratio_by_key[k] / max(1, key_counts[k])
 
-    cluster_node = "CLUSTER"
-    G.add_node(cluster_node,
-               label=(f"Cluster Pattern\n"
-                      f"Dominance: {int(d['dominance']*100)}%\n"
-                      f"Cohesivity: {d['cohesivity_pct']}%\n"
-                      f"Chaining: {d['chaining_pct']}%\n"
-                      f"Records: {d['size']}"),
-               color="#3498DB", size=26)
+st.subheader("🧭 Discovered Columns")
+st.dataframe(
+    pd.DataFrame({
+        "Column": list(key_counts.keys()),
+        "Coverage (#records)": [key_counts[k] for k in key_counts.keys()],
+        "Likely Numeric (0..1)": [round(numeric_ratio_by_key[k], 2) for k in key_counts.keys()],
+        "Distinct Values": [len(value_counts_by_key[k]) for k in key_counts.keys()]
+    }).sort_values(["Coverage (#records)","Distinct Values"], ascending=[False, True]),
+    use_container_width=True
+)
 
-    decision = "ACT" if d["dominance"] >= 0.6 else "REVIEW"
-    action = predict_action(d["anchor"], d["value"], d["dominance"], d["size"])
+with st.expander("🔎 Sample values per column (top 5)"):
+    sample_df = pd.DataFrame({
+        "Column": list(key_counts.keys()),
+        "Samples": [
+            ", ".join([v for v, _ in value_counts_by_key[k].most_common(5)])
+            for k in key_counts.keys()
+        ]
+    }).sort_values("Column")
+    st.dataframe(sample_df, use_container_width=True)
 
-    decision_node = "DECISION"
-    G.add_node(decision_node, label=f"{decision}\n{action}", color="red" if decision == "ACT" else "orange", size=32)
+# ==================================================
+# BUILD DATASET (generic)
+# ==================================================
+@st.cache_data(show_spinner=False)
+def build_dataset(records, target_key, top_classes, topK=10):
+    # Global top-K categorical values per (non-target) column
+    col_top_values = {}
+    for k, counter in value_counts_by_key.items():
+        if k == target_key:
+            continue
+        # auto-fit K via sqrt heuristic
+        K = max(3, min(topK, int(np.sqrt(len(counter))) + 3))
+        col_top_values[k] = [v for v, _ in counter.most_common(K)]
 
-    G.add_edge(signal_node, cluster_node, arrows="to")
-    G.add_edge(cluster_node, decision_node, arrows="to")
+    rows = []
+    for m in records:
+        kv = parse_kv(m["text"])
+        if target_key not in kv:
+            continue
+        # Use first target value present
+        tval = kv[target_key][0]
+        label = tval if tval in top_classes else "Other"
 
-    net = Network(height="450px", width="100%", directed=True, bgcolor="#ffffff")
-    net.from_nx(G)
-    net.set_options("""
-    { "physics": { "enabled": false },
-      "edges": { "arrows": { "to": { "enabled": true } } }
-    }""")
+        feats = {}
+        # One-hot encodings for top categorical values
+        for k, tops in col_top_values.items():
+            vals = kv.get(k, [])
+            present_set = set(vals)
+            for v in tops:
+                feats[f"{k}=={v}"] = 1 if v in present_set else 0
 
-    with tempfile.NamedTemporaryFile(delete=False, suffix=".html") as f:
-        net.save_graph(f.name)
-        components.html(open(f.name).read(), height=480)
+        # Numeric features (mean per column)
+        for k in kv.keys():
+            if k == target_key:
+                continue
+            nums = [extract_numeric(v) for v in kv.get(k, [])]
+            nums_clean = [x for x in nums if not np.isnan(x)]
+            feats[f"{k}__num_mean"] = float(np.mean(nums_clean)) if nums_clean else 0.0
 
-render_explainable_topology(selected_decision)
+        # Text-shape features (avg tokens per column)
+        for k in kv.keys():
+            if k == target_key:
+                continue
+            toks = [token_count(v) for v in kv.get(k, [])]
+            feats[f"{k}__tok_mean"] = float(np.mean(toks)) if toks else 0.0
 
-with st.expander("📄 Evidence Records (Selected Decision)"):
-    for r in selected_decision["records"][:12]:
-        st.write("•", r["text"])
+        rows.append({"label": label, **feats})
+
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+    # Drop zero-variance columns
+    nunique = df.nunique(dropna=False)
+    keep_cols = [c for c in df.columns if c == "label" or nunique[c] > 1]
+    return df[keep_cols]
+
+# ==================================================
+# BUSINESS-ORIENTED TARGET DISCOVERY
+# ==================================================
+ACTION_TOKENS = {
+    "approve", "approved", "approval",
+    "reject", "rejected", "decline", "declined",
+    "allocate", "allocated", "allocation",
+    "dealloc", "release", "released", "cancel", "cancelled", "canceled",
+    "success", "successful", "fail", "failed",
+    "hire", "hired", "selected", "shortlisted", "offer",
+    "escalate", "escalated", "green", "amber", "red", "blocked", "closed", "open"
+}
+ACTION_LIKE_COLUMN_TOKENS = {
+    "status", "decision", "outcome", "result", "action",
+    "resolution", "disposition", "approval", "allocation", "severity", "priority"
+}
+
+def is_action_like_value(v: str) -> bool:
+    t = str(v).strip().lower()
+    return any(tok in t for tok in ACTION_TOKENS)
+
+def is_actionable_target(key: str, value_counter: Counter) -> bool:
+    """Heuristic: (a) column name looks 'decision-like' OR (b) any top values look like decisions."""
+    k = str(key).lower()
+    name_ok = any(tok in k for tok in ACTION_LIKE_COLUMN_TOKENS)
+    if name_ok:
+        return True
+    for v, _ in value_counter.most_common(15):
+        if is_action_like_value(v):
+            return True
+    return False
+
+# ==================================================
+# PRE-CORRELATION ACROSS VECTOR DB KEYS (business explainer)
+# ==================================================
+@st.cache_data(show_spinner=False)
+def presence_matrix(records, eligible_keys):
+    # n x m binary presence of keys in each record
+    mat = np.zeros((len(records), len(eligible_keys)), dtype=np.float32)
+    for i, m in enumerate(records):
+        kv = parse_kv(m["text"])
+        present = set(kv.keys())
+        for j, k in enumerate(eligible_keys):
+            if k in present:
+                mat[i, j] = 1.0
+    return mat
+
+def phi_corr_binary(x, y):
+    """Phi coefficient for binary arrays; equals Pearson on {0,1}."""
+    x_bar = x.mean()
+    y_bar = y.mean()
+    denom = math.sqrt(x_bar*(1-x_bar)*y_bar*(1-y_bar)) + 1e-12
+    return float(((x*y).mean() - x_bar*y_bar) / denom)
+
+@st.cache_data(show_spinner=False)
+def precorrelate_keys(records, key_counts, max_keys=25, min_coverage=0.1):
+    """Return keys, phi-corr matrix and a co-occurrence lift matrix."""
+    n = len(records)
+    # choose top keys by coverage, filter by min coverage & avoid obvious IDs
+    sorted_keys = sorted(
+        [k for k in key_counts.keys() if (key_counts[k]/max(1,n)) >= min_coverage and not looks_like_id_key(k)],
+        key=lambda k: key_counts[k], reverse=True
+    )[:max_keys]
+    if not sorted_keys:
+        return [], np.zeros((0,0)), np.zeros((0,0))
+
+    M = presence_matrix(records, sorted_keys)  # n x m
+    m = M.shape[1]
+    phi = np.zeros((m, m), dtype=np.float32)
+    lift = np.ones((m, m), dtype=np.float32)
+    p = M.mean(axis=0)  # prevalence per key
+
+    for i in range(m):
+        xi = M[:, i]
+        for j in range(i, m):
+            xj = M[:, j]
+            # phi
+            r = phi_corr_binary(xi, xj)
+            phi[i, j] = phi[j, i] = r
+            # lift = P(A&B) / (P(A)*P(B))
+            pab = float((xi * xj).mean())
+            denom = float(max(p[i] * p[j], 1e-12))
+            lift_ij = pab / denom if denom > 0 else 1.0
+            lift[i, j] = lift[j, i] = lift_ij
+
+    return sorted_keys, phi, lift
+
+st.subheader("🔗 Pre‑correlation across columns (drivers & relationships)")
+prec_keys, prec_phi, prec_lift = precorrelate_keys(records, key_counts, max_keys=25, min_coverage=0.1)
+
+if len(prec_keys) >= 2:
+    # Show a small heatmap for |phi| correlations
+    fig_corr, ax_corr = plt.subplots(figsize=(min(10, 0.5+0.35*len(prec_keys)), min(8, 0.5+0.35*len(prec_keys))))
+    im = ax_corr.imshow(np.abs(prec_phi), cmap="Blues")
+    ax_corr.set_xticks(range(len(prec_keys)))
+    ax_corr.set_yticks(range(len(prec_keys)))
+    ax_corr.set_xticklabels([k[:20] for k in prec_keys], rotation=90)
+    ax_corr.set_yticklabels([k[:20] for k in prec_keys])
+    ax_corr.set_title("Absolute key-to-key presence correlation (ϕ)")
+    fig_corr.colorbar(im, ax=ax_corr, fraction=0.046, pad=0.04)
+    st.pyplot(fig_corr, clear_figure=True)
+else:
+    st.info("Not enough recurring columns to compute a correlation view yet.")
+
+# ==================================================
+# RANK TARGETS: Actionable OR Dependent + Has Pre‑correlated Drivers
+# ==================================================
+@st.cache_data(show_spinner=False)
+def dependency_scores_for_key(records, key: str, value_counter: Counter, topK_for_scoring: int = 10):
+    """
+    Build a quick dataset with 'key' as target (top-3 classes + 'Other'),
+    then compute mean MI and accuracy lift over majority baseline using a shallow tree.
+    """
+    top_classes = [v for v, _ in value_counter.most_common(3)]
+    df_k = build_dataset(records, target_key=key, top_classes=top_classes, topK=topK_for_scoring)
+
+    if df_k.empty or df_k["label"].nunique() < 2:
+        return 0.0, 0.0, 0
+
+    feature_cols_k = [c for c in df_k.columns if c != "label"]
+    X = df_k[feature_cols_k].values
+    labels_k = sorted(df_k["label"].unique())
+    y = df_k["label"].map({l: i for i, l in enumerate(labels_k)}).values
+
+    if X.shape[1] == 0 or len(np.unique(y)) < 2:
+        return 0.0, 0.0, len(df_k)
+
+    try:
+        mi = mutual_info_classif(X, y, discrete_features=False, random_state=42)
+        mean_mi = float(np.mean(mi)) if mi is not None and len(mi) else 0.0
+    except Exception:
+        mean_mi = 0.0
+
+    majority = np.bincount(y).max() / max(1, len(y))
+    try:
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y, test_size=0.3, random_state=42,
+            stratify=y if min(np.bincount(y)) >= 2 else None
+        )
+        tmp_max_depth = int(min(8, max(3, np.log2(max(2, len(df_k))) + 1)))
+        tmp_clf = DecisionTreeClassifier(max_depth=tmp_max_depth, random_state=42)
+        tmp_clf.fit(X_train, y_train)
+        acc = float((tmp_clf.predict(X_test) == y_test).mean())
+        lift = max(0.0, acc - majority)
+    except Exception:
+        lift = 0.0
+
+    return mean_mi, lift, len(df_k)
+
+def count_pre_drivers_for_key(k: str, prec_keys, prec_phi, phi_threshold=0.12):
+    """How many other keys show material correlation with target-key presence?"""
+    if k not in prec_keys:
+        return 0
+    idx = prec_keys.index(k)
+    row = prec_phi[idx, :]
+    # exclude self, count others with |phi| above threshold
+    return int((np.abs(row) > phi_threshold).sum() - 1)
+
+def actionable_or_dependent_keys(
+    records,
+    key_counts: Counter,
+    value_counts_by_key: dict,
+    prec_keys,
+    prec_phi,
+    min_coverage: float = 0.2,
+    min_mean_mi: float = 1e-3,
+    min_acc_lift: float = 0.05,
+    max_cardinality: int = 60,
+    min_pre_drivers: int = 1,
+    phi_threshold: float = 0.12
+):
+    n = len(records)
+    out = []
+    for k, c in key_counts.items():
+        vc = value_counts_by_key[k]
+        if len(vc) < 2:
+            continue
+
+        cover = c / max(1, n)
+        is_act = is_actionable_target(k, vc)
+
+        # cardinality screen (allow if actionable even if high-cardinality)
+        if not is_act and len(vc) > max_cardinality:
+            continue
+
+        # basic coverage (relax if actionable)
+        cov_ok = (cover >= min_coverage) or (is_act and cover >= 0.1)
+        if not cov_ok:
+            continue
+
+        # require at least N pre-correlated drivers (based on presence phi)
+        n_drivers = count_pre_drivers_for_key(k, prec_keys, prec_phi, phi_threshold=phi_threshold)
+        if n_drivers < min_pre_drivers:
+            # if strongly actionable by name/values, allow with zero drivers
+            if not is_act:
+                continue
+
+        mean_mi, lift, n_rows = (0.0, 0.0, 0)
+        if not is_act:  # if not actionable, verify dependency via MI/lift
+            mean_mi, lift, n_rows = dependency_scores_for_key(records, k, vc)
+
+        if is_act or (mean_mi >= min_mean_mi) or (lift >= min_acc_lift):
+            out.append((k, is_act, cover, mean_mi, lift, n_rows, n_drivers))
+
+    # sort: actionable first, then by drivers, then by lift, then MI, then coverage
+    out.sort(key=lambda x: (not x[1], -x[6], -x[4], -x[3], -x[2]))
+    return out
+
+# ==================================================
+# TARGET COLUMN SELECTION (Business-friendly)
+# ==================================================
+st.subheader("🎯 Choose the Business Outcome (Target)")
+
+filtered_candidates = actionable_or_dependent_keys(
+    records,
+    key_counts=key_counts,
+    value_counts_by_key=value_counts_by_key,
+    prec_keys=prec_keys,
+    prec_phi=prec_phi,
+    min_coverage=0.2,
+    min_mean_mi=1e-3,
+    min_acc_lift=0.05,
+    max_cardinality=60,
+    min_pre_drivers=1,
+    phi_threshold=0.12
+)
+
+def fallback_entropy_choice():
+    n = len(records)
+    candidates = []
+    for k, c in key_counts.items():
+        vc = value_counts_by_key[k]
+        if len(vc) < 2:
+            continue
+        cover = c / max(1, n)
+        score = (entropy(vc) * 0.7) + (cover * 0.3)
+        candidates.append((k, score, cover))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: x[1], reverse=True)
+    for k, score, cover in candidates:
+        if cover >= 0.2:
+            return k
+    return candidates[0][0]
+
+if filtered_candidates:
+    auto_target_key = filtered_candidates[0][0]
+else:
+    auto_target_key = fallback_entropy_choice()
+
+if not auto_target_key:
+    st.error("No suitable target column found (need at least one column with 2+ distinct values).")
+    st.stop()
+
+if filtered_candidates:
+    options = [k for (k, *_rest) in filtered_candidates]
+else:
+    st.warning(
+        "No columns qualified as **actionable** or **dependent** with drivers. "
+        "Falling back to entropy+coverage ranking."
+    )
+    # Show all eligible (2+ distinct values), sorted by entropy+coverage
+    n = len(records)
+    eligible = []
+    for k, c in key_counts.items():
+        vc = value_counts_by_key[k]
+        if len(vc) < 2:
+            continue
+        cover = c / max(1, n)
+        score = (entropy(vc) * 0.7) + (cover * 0.3)
+        eligible.append((k, score))
+    eligible.sort(key=lambda x: x[1], reverse=True)
+    options = [k for k, _ in eligible]
+
+# Place auto target first
+if auto_target_key in options:
+    options = [auto_target_key] + [k for k in options if k != auto_target_key]
+
+target_key = st.selectbox(
+    "Pick an **Outcome** column (shortlisted for business impact):",
+    options=options,
+    index=0,
+    help="We shortlist outcome-like or dependent columns that show relationships with other fields."
+)
+
+# Explainer table (business reasons)
+if filtered_candidates:
+    st.markdown("**Why these columns are shown:**")
+    explain_df = pd.DataFrame(
+        [
+            {
+                "Outcome Column": k,
+                "Actionable Name/Values?": "Yes" if is_act else "No",
+                "Coverage": f"{cover:.0%}",
+                "Mean Mutual Info": f"{mi:.4f}",
+                "Accuracy Lift vs Majority": f"{lift:.1%}",
+                "Rows Used (scoring)": nrows,
+                "Pre‑correlated Drivers (#)": drivers
+            }
+            for (k, is_act, cover, mi, lift, nrows, drivers) in filtered_candidates
+        ]
+    )
+    st.dataframe(explain_df, use_container_width=True)
+
+# Show the top values for context
+vc_target = value_counts_by_key[target_key]
+st.write("Top outcome values:", [v for v, _ in vc_target.most_common(5)])
+
+# Decide class set: top 3 values; others → "Other"
+top_classes = [v for v, _ in vc_target.most_common(3)]
+
+# ==================================================
+# BUILD DATASET for chosen target
+# ==================================================
+st.subheader("🧱 Feature Construction")
+
+per_column_topK = st.slider(
+    "Per‑column top‑K values (one‑hot width)",
+    min_value=3, max_value=30, value=10,
+    help="Wider K captures more categorical variety; smaller K generalizes more."
+)
+df = build_dataset(records, target_key=target_key, top_classes=top_classes, topK=per_column_topK)
+
+if df.empty or df["label"].nunique() < 2:
+    st.error("Not enough labeled data after frequency labeling. Upload more records or try another outcome.")
+    st.stop()
+
+# Merge rare classes into "Other" to ensure >=2 samples/class
+class_counts = df["label"].value_counts()
+if class_counts.min() < 2:
+    st.warning("Rare classes detected (<2 samples). Merging into 'Other' for stability.")
+    rare = set(class_counts[class_counts < 2].index.tolist())
+    df["label"] = df["label"].apply(lambda l: l if l not in rare else "Other")
+
+st.markdown("**Training data preview:**")
+st.dataframe(df.head(15), use_container_width=True)
+
+# ==================================================
+# TRAIN DECISION TREE (robust split)
+# ==================================================
+feature_cols = [c for c in df.columns if c != "label"]
+X = df[feature_cols].values
+labels = sorted(df["label"].unique())
+label_to_int = {l: i for i, l in enumerate(labels)}
+y = df["label"].map(label_to_int).values
+
+# Auto-size hyperparams by dataset size
+n_samples = len(df)
+auto_max_depth = int(min(12, max(3, np.log2(max(2, n_samples))) + 2))
+auto_test_size = 0.3
+
+# Robust split (stratify only if all classes have >=2 samples)
+stratify_param = y if len(np.unique(y)) > 1 and min(np.bincount(y)) >= 2 else None
+try:
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=auto_test_size, random_state=42, stratify=stratify_param
+    )
+except ValueError:
+    X_train, X_test, y_train, y_test = train_test_split(
+        X, y, test_size=auto_test_size, random_state=42
+    )
+
+clf = DecisionTreeClassifier(max_depth=auto_max_depth, random_state=42)
+clf.fit(X_train, y_train)
+
+st.subheader("📋 Quality Check (Classification Report)")
+st.code(classification_report(y_test, clf.predict(X_test), target_names=labels, digits=3), language="text")
+
+# ==================================================
+# BUSINESS-FRIENDLY TREE VISUALIZATION
+# ==================================================
+def tree_to_graphviz(clf, feature_names, class_names):
+    dot = graphviz.Digraph()
+    dot.attr('node', shape='box', style='rounded,filled', color='lightgrey', fontname='Helvetica')
+    dot.attr('edge', fontname='Helvetica')
+
+    rules = export_text(clf, feature_names=feature_names)
+    lines = rules.strip().split("\n")
+
+    node_id = 0
+    stack = []
+
+    for line in lines:
+        depth = line.count("|   ")
+        content = line.split("|---")[-1].strip()
+
+        # Condition vs Leaf
+        if "<=" in content or ">" in content:
+            parts = content.split()
+            # parts looks like: ['feature_name', '<=', 'threshold', 'class:', '...']
+            feat = make_business_name(parts[0])
+            threshold = parts[2]
+            label = f"{feat} ≤ {threshold}"
+        else:
+            # Leaf lines usually end with "class: X"
+            # Extract last token as class index
+            try:
+                class_idx = int(content.split()[-1])
+                outcome = class_names[class_idx]
+            except Exception:
+                outcome = content
+            label = f"Outcome: {outcome}"
+
+        node_name = f"node{node_id}"
+        dot.node(node_name, label)
+
+        # Connect to parent with Yes/No edges based on depth transitions
+        if stack:
+            parent_depth, parent_name = stack[-1]
+            if depth > parent_depth:
+                dot.edge(parent_name, node_name, label="Yes")
+            else:
+                while stack and stack[-1][0] >= depth:
+                    stack.pop()
+                if stack:
+                    st_parent = stack[-1][1]
+                    dot.edge(st_parent, node_name, label="No")
+
+        stack.append((depth, node_name))
+        node_id += 1
+
+    return dot, rules
+
+st.subheader("🌳 Business Decision Flow")
+dot, rules_text = tree_to_graphviz(clf, feature_cols, labels)
+st.graphviz_chart(dot)
+
+# Downloads: SVG (if available), DOT, Rules
+st.subheader("⬇️ Download Decision Assets")
+col_dl1, col_dl2, col_dl3 = st.columns(3)
+
+with col_dl1:
+    try:
+        svg_bytes = dot.pipe(format="svg")
+        st.download_button(
+            "Download Tree (SVG)",
+            data=svg_bytes,
+            file_name="decision_tree.svg",
+            mime="image/svg+xml"
+        )
+    except Exception:
+        st.info("SVG export not available in this environment. Use DOT download instead.")
+
+with col_dl2:
+    st.download_button(
+        "Download Tree (DOT)",
+        data=dot.source,
+        file_name="decision_tree.dot",
+        mime="text/vnd.graphviz"
+    )
+
+with col_dl3:
+    st.download_button(
+        "Download Rules (TXT)",
+        data=rules_text,
+        file_name="decision_tree_rules.txt",
+        mime="text/plain"
+    )
+
+# ==================================================
+# FEATURE IMPORTANCE (business-friendly names) + CSV
+# ==================================================
+st.subheader("🏷️ What drives the decision? (Feature Importance)")
+importances = clf.feature_importances_
+order = np.argsort(importances)[::-1]
+topN = min(20, len(order))
+
+fig_imp, ax_imp = plt.subplots(figsize=(6, max(3, topN * 0.35)))
+ax_imp.barh(
+    [make_business_name(feature_cols[i]) for i in order[:topN]][::-1],
+    importances[order[:topN]][::-1],
+    color="#4B9CD3"
+)
+ax_imp.set_xlabel("Importance")
+st.pyplot(fig_imp, clear_figure=True)
+
+# Download importance CSV
+fi_df = pd.DataFrame({
+    "Feature": [make_business_name(feature_cols[i]) for i in order],
+    "Importance": importances[order]
+})
+st.download_button(
+    "Download Feature Importance (CSV)",
+    data=fi_df.to_csv(index=False),
+    file_name="feature_importance.csv",
+    mime="text/csv"
+)
+
+# ==================================================
+# PREDICTIONS + BUSINESS ACTION MAPPING
+# ==================================================
+st.subheader("📌 Apply to current data")
+
+df_pred = df.copy()
+pred_int = clf.predict(df_pred[feature_cols].values)
+pred_labels = [labels[i] for i in pred_int]
+df_pred["pred_label"] = pred_labels
+
+st.markdown("#### Map predicted outcomes to business actions")
+actions = ["Allocate Resources", "Review Allocation", "Release Capacity"]
+
+label_action_map = {}
+for lab in labels:
+    default_choice = default_action_for_label(lab)
+    label_action_map[lab] = st.selectbox(
+        f"Action for outcome '{lab}':",
+        actions,
+        index=actions.index(default_choice) if default_choice in actions else 1
+    )
+
+df_pred["business_action"] = df_pred["pred_label"].map(label_action_map)
+
+st.dataframe(df_pred.head(20), use_container_width=True)
+
+# Summary & Downloads
+st.markdown("**Summary by predicted outcome:**")
+pred_summary = df_pred["pred_label"].value_counts().rename_axis("outcome").reset_index(name="count")
+st.dataframe(pred_summary, use_container_width=True)
+
+st.markdown("**Summary by business action:**")
+action_summary = df_pred["business_action"].value_counts().rename_axis("action").reset_index(name="count")
+st.dataframe(action_summary, use_container_width=True)
+
+st.download_button(
+    "Download Predictions (CSV)",
+    data=df_pred.to_csv(index=False),
+    file_name="predictions_with_actions.csv",
+    mime="text/csv"
+)
